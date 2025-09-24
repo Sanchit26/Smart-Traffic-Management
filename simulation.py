@@ -10,10 +10,16 @@ import random
 import math
 import time
 import threading
+import json  # NEW: for structured event logs
 # from vehicle_detection import detection
 import pygame
 import sys
 import os
+import tempfile  # NEW: for temporary frame files
+try:
+    import requests  # NEW: for posting frames/events to backend
+except Exception:
+    requests = None
 
 # options={
 #    'model':'./cfg/yolo.cfg',     #specifying the path of model
@@ -32,7 +38,7 @@ defaultMaximum = 60
 
 signals = []
 noOfSignals = 4
-simTime = 300       # change this to change time of simulation
+simTime = 100       # change this to change time of simulation
 timeElapsed = 0
 
 currentGreen = 0   # Indicates which signal is green
@@ -57,14 +63,15 @@ noOfLanes = 2
 # Red signal time at which cars will be detected at a signal
 detectionTime = 5
 
-speeds = {'car':2.25, 'bus':1.8, 'truck':1.8, 'rickshaw':2, 'bike':2.5}  # average speeds of vehicles
+# === NEW: Extend speeds with ambulance (emergency vehicle) ===
+speeds = {'car':2.25, 'bus':1.8, 'truck':1.8, 'rickshaw':2, 'bike':2.5, 'ambulance':3.0}  # average speeds of vehicles
 
 # Coordinates of start
 x = {'right':[0,0,0], 'down':[755,727,697], 'left':[1400,1400,1400], 'up':[602,627,657]}    
 y = {'right':[348,370,398], 'down':[0,0,0], 'left':[498,466,436], 'up':[800,800,800]}
 
 vehicles = {'right': {0:[], 1:[], 2:[], 'crossed':0}, 'down': {0:[], 1:[], 2:[], 'crossed':0}, 'left': {0:[], 1:[], 2:[], 'crossed':0}, 'up': {0:[], 1:[], 2:[], 'crossed':0}}
-vehicleTypes = {0:'car', 1:'bus', 2:'truck', 3:'rickshaw', 4:'bike'}
+vehicleTypes = {0:'car', 1:'bus', 2:'truck', 3:'rickshaw', 4:'bike', 5:'ambulance'}  # NEW: ambulance
 directionNumbers = {0:'right', 1:'down', 2:'left', 3:'up'}
 
 # Coordinates of signal image, timer, and vehicle count
@@ -87,6 +94,32 @@ gap2 = 15   # moving gap
 
 pygame.init()
 simulation = pygame.sprite.Group()
+
+# Base dir for assets so relative loads work regardless of current working directory
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+def asset_path(*parts):
+    return os.path.join(SCRIPT_DIR, *parts)
+
+# === NEW: Simple structured event logger for future dashboard integration ===
+class EventLogger:
+    events = []  # store events in-memory for optional future use
+
+    @staticmethod
+    def log(event_type, data=None):
+        evt = {
+            "ts": time.time(),
+            "event": event_type,
+        }
+        if data:
+            evt.update(data)
+        EventLogger.events.append(evt)
+        # Print out a structured log that a dashboard can consume later
+        print(json.dumps(evt))
+
+# === NEW: Emergency preemption state ===
+emergency_active = False
+emergency_direction = None  # one of 'right','down','left','up'
+last_signal_change_from = None  # track for logging transitions
 
 class TrafficSignal:
     def __init__(self, red, yellow, green, minimum, maximum):
@@ -112,12 +145,26 @@ class Vehicle(pygame.sprite.Sprite):
         self.willTurn = will_turn
         self.turned = 0
         self.rotateAngle = 0
+        # NEW (Anomaly detection): track last movement time/pos
+        self.last_pos = (self.x, self.y)
+        self.last_moved_time = time.time()
+        self.anomaly_reported = False
         vehicles[direction][lane].append(self)
         # self.stop = stops[direction][lane]
         self.index = len(vehicles[direction][lane]) - 1
-        path = "images/" + direction + "/" + vehicleClass + ".png"
-        self.originalImage = pygame.image.load(path)
-        self.currentImage = pygame.image.load(path)
+        path = asset_path("images", direction, vehicleClass + ".png")
+        # NEW: load with fallback to avoid breaking simulation if ambulance asset missing
+        try:
+            self.originalImage = pygame.image.load(path)
+            self.currentImage = pygame.image.load(path)
+        except Exception as e:
+            fallback = asset_path("images", direction, "car.png")
+            try:
+                self.originalImage = pygame.image.load(fallback)
+                self.currentImage = pygame.image.load(fallback)
+                EventLogger.log("asset_missing", {"path": path, "fallback": fallback})
+            except Exception:
+                raise e
 
     
         if(direction=='right'):
@@ -159,6 +206,14 @@ class Vehicle(pygame.sprite.Sprite):
         screen.blit(self.currentImage, (self.x, self.y))
 
     def move(self):
+        # === NEW (Anomaly detection): detect if vehicle is stopped too long while having green ===
+        def update_movement_tracking():
+            moved = (self.x, self.y) != self.last_pos
+            if moved:
+                self.last_pos = (self.x, self.y)
+                self.last_moved_time = time.time()
+            return moved
+
         if(self.direction=='right'):
             if(self.crossed==0 and self.x+self.currentImage.get_rect().width>stopLines[self.direction]):   # if the image has crossed stop line now
                 self.crossed = 1
@@ -264,6 +319,25 @@ class Vehicle(pygame.sprite.Sprite):
                 if((self.y>=self.stop or self.crossed == 1 or (currentGreen==3 and currentYellow==0)) and (self.index==0 or self.y>(vehicles[self.direction][self.lane][self.index-1].y + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().height + gap2) or (vehicles[self.direction][self.lane][self.index-1].turned==1))):                
                     self.y -= self.speed
 
+        # NEW (Anomaly detection): after attempting to move, update movement tracking and check stop duration
+        moved_now = update_movement_tracking()
+        # Only check anomaly for leading vehicle in lane, with green signal, not crossed
+        if (
+            self.index == 0 and self.crossed == 0 and currentYellow == 0 and directionNumbers[currentGreen] == self.direction
+        ):
+            stopped_for = time.time() - self.last_moved_time
+            if stopped_for >= 20 and not self.anomaly_reported:
+                self.anomaly_reported = True
+                EventLogger.log(
+                    "anomaly_detected",
+                    {
+                        "direction": self.direction,
+                        "lane": self.lane,
+                        "vehicleClass": self.vehicleClass,
+                        "stopped_for_secs": round(stopped_for, 1),
+                    },
+                )
+
 # Initialization of signals with default values
 def initialize():
     ts1 = TrafficSignal(0, defaultYellow, defaultGreen, defaultMinimum, defaultMaximum)
@@ -327,28 +401,63 @@ def setTime():
     # greenTime = random.randint(15,50)
     signals[(currentGreen+1)%(noOfSignals)].green = greenTime
    
+# === NEW: Emergency detection utility ===
+def check_and_update_emergency_state():
+    global emergency_active, emergency_direction
+    found_dir = None
+    for d in ['right','down','left','up']:
+        # If any ambulance is waiting (not crossed) in any lane of this direction
+        waiting = any(
+            (v.vehicleClass == 'ambulance' and v.crossed == 0)
+            for lane in [0,1,2]
+            for v in vehicles[d][lane]
+        )
+        if waiting:
+            found_dir = d
+            break
+
+    if found_dir and not emergency_active:
+        emergency_active = True
+        emergency_direction = found_dir
+        EventLogger.log("ambulance_detected", {"direction": found_dir})
+    elif not found_dir and emergency_active:
+        EventLogger.log("emergency_cleared", {"previous_direction": emergency_direction})
+        emergency_active = False
+        emergency_direction = None
+
 def repeat():
     global currentGreen, currentYellow, nextGreen
     while(signals[currentGreen].green>0):   # while the timer of current green signal is not zero
         printStatus()
         updateValues()
+        # NEW: Emergency preemption — force early end of current green to switch immediately
+        if emergency_active and directionNumbers[currentGreen] != emergency_direction:
+            # Immediately end current green (skip yellow later)
+            signals[currentGreen].green = 0
+            signals[currentGreen].yellow = 0
+            break
         if(signals[(currentGreen+1)%(noOfSignals)].red==detectionTime):    # set time of next green signal 
             thread = threading.Thread(name="detection",target=setTime, args=())
             thread.daemon = True
             thread.start()
             # setTime()
         time.sleep(1)
-    currentYellow = 1   # set yellow signal on
+    # If emergency is active, skip yellow and switch immediately
+    if emergency_active:
+        currentYellow = 0
+    else:
+        currentYellow = 1   # set yellow signal on
     vehicleCountTexts[currentGreen] = "0"
     # reset stop coordinates of lanes and vehicles 
     for i in range(0,3):
         stops[directionNumbers[currentGreen]][i] = defaultStop[directionNumbers[currentGreen]]
         for vehicle in vehicles[directionNumbers[currentGreen]][i]:
             vehicle.stop = defaultStop[directionNumbers[currentGreen]]
-    while(signals[currentGreen].yellow>0):  # while the timer of current yellow signal is not zero
-        printStatus()
-        updateValues()
-        time.sleep(1)
+    if not emergency_active:
+        while(signals[currentGreen].yellow>0):  # while the timer of current yellow signal is not zero
+            printStatus()
+            updateValues()
+            time.sleep(1)
     currentYellow = 0   # set yellow signal off
     
     # reset all signal times of current signal to default times
@@ -356,9 +465,30 @@ def repeat():
     signals[currentGreen].yellow = defaultYellow
     signals[currentGreen].red = defaultRed
        
-    currentGreen = nextGreen # set next signal as green signal
+    prev_dir_idx = currentGreen
+    if emergency_active and emergency_direction is not None:
+        # NEW: emergency preemption — switch to the emergency direction immediately
+        currentGreen = [k for k,v in directionNumbers.items() if v == emergency_direction][0]
+        # CHANGE: Do NOT force 60s; treat ambulance as normal for timing.
+        # Keep existing configured green; if it's non-positive, give a minimal safety window.
+        if signals[currentGreen].green <= 0:
+            signals[currentGreen].green = defaultMinimum
+        reason = "emergency_preemption"
+    else:
+        currentGreen = nextGreen # set next signal as green signal
+        reason = "normal_cycle"
     nextGreen = (currentGreen+1)%noOfSignals    # set next green signal
     signals[nextGreen].red = signals[currentGreen].yellow+signals[currentGreen].green    # set the red time of next to next signal as (yellow time + green time) of next signal
+
+    # NEW: structured log for signal change
+    EventLogger.log(
+        "signal_changed",
+        {
+            "from": directionNumbers[prev_dir_idx],
+            "to": directionNumbers[currentGreen],
+            "reason": reason,
+        },
+    )
     repeat()     
 
 # Print the signal timers on cmd
@@ -388,7 +518,11 @@ def updateValues():
 # Generating vehicles in the simulation
 def generateVehicles():
     while(True):
-        vehicle_type = random.randint(0,4)
+        # NEW: Occasionally spawn an ambulance with low probability
+        if random.random() < 0.01:
+            vehicle_type = 5  # ambulance
+        else:
+            vehicle_type = random.randint(0,4)
         if(vehicle_type==4):
             lane_number = 0
         else:
@@ -411,7 +545,15 @@ def generateVehicles():
             direction_number = 2
         elif(temp<a[3]):
             direction_number = 3
-        Vehicle(lane_number, vehicleTypes[vehicle_type], direction_number, directionNumbers[direction_number], will_turn)
+        v = Vehicle(lane_number, vehicleTypes[vehicle_type], direction_number, directionNumbers[direction_number], will_turn)
+        # NEW: On ambulance spawn, activate emergency and force immediate preemption
+        if vehicle_type == 5:
+            # Mark emergency state and force current green to end ASAP
+            global emergency_active, emergency_direction
+            emergency_active = True
+            emergency_direction = directionNumbers[direction_number]
+            EventLogger.log("ambulance_detected", {"direction": emergency_direction, "lane": lane_number})
+            signals[currentGreen].green = 0
         time.sleep(0.75)
 
 def simulationTime():
@@ -450,20 +592,26 @@ class Main:
     screenSize = (screenWidth, screenHeight)
 
     # Setting background image i.e. image of intersection
-    background = pygame.image.load('images/mod_int.png')
+    background = pygame.image.load(asset_path('images', 'mod_int.png'))
 
     screen = pygame.display.set_mode(screenSize)
     pygame.display.set_caption("SIMULATION")
 
     # Loading signal images and font
-    redSignal = pygame.image.load('images/signals/red.png')
-    yellowSignal = pygame.image.load('images/signals/yellow.png')
-    greenSignal = pygame.image.load('images/signals/green.png')
+    redSignal = pygame.image.load(asset_path('images', 'signals', 'red.png'))
+    yellowSignal = pygame.image.load(asset_path('images', 'signals', 'yellow.png'))
+    greenSignal = pygame.image.load(asset_path('images', 'signals', 'green.png'))
     font = pygame.font.Font(None, 30)
 
     thread3 = threading.Thread(name="generateVehicles",target=generateVehicles, args=())    # Generating vehicles
     thread3.daemon = True
     thread3.start()
+
+    # Frame streaming config (optional)
+    POST_FRAMES = os.environ.get("POST_FRAMES", "0") == "1"
+    FRAMES_URL = os.environ.get("FRAMES_URL", "http://localhost:5000/simulation/frame")
+    FRAME_POST_INTERVAL = float(os.environ.get("FRAME_POST_INTERVAL", "0.5"))  # seconds
+    last_frame_post = 0.0
 
     while True:
         for event in pygame.event.get():
@@ -471,6 +619,8 @@ class Main:
                 sys.exit()
 
         screen.blit(background,(0,0))   # display background in simulation
+        # NEW: Check and update emergency state based on current vehicles
+        check_and_update_emergency_state()
         for i in range(0,noOfSignals):  # display signal and set timer according to current status: green, yello, or red
             if(i==currentGreen):
                 if(currentYellow==1):
@@ -513,6 +663,27 @@ class Main:
             # vehicle.render(screen)
             vehicle.move()
         pygame.display.update()
+
+        # NEW: Optionally post current frame to Dashboard backend
+        if POST_FRAMES and requests is not None:
+            now_ts = time.time()
+            if now_ts - last_frame_post >= FRAME_POST_INTERVAL:
+                try:
+                    tmp_path = os.path.join(tempfile.gettempdir(), "sim_frame.png")
+                    pygame.image.save(screen, tmp_path)
+                    with open(tmp_path, "rb") as f:
+                        data = f.read()
+                    # Send as raw bytes with content-type set
+                    requests.post(
+                        FRAMES_URL,
+                        data=data,
+                        headers={"Content-Type": "application/octet-stream"},
+                        timeout=0.5,
+                    )
+                except Exception:
+                    pass
+                finally:
+                    last_frame_post = now_ts
 
 Main()
 
